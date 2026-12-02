@@ -24,8 +24,13 @@ public class StatusController : ControllerBase
     [HttpGet("api/status/health")]
     public async Task<IActionResult> Health()
     {
-        var printOk = await _printer.IsAvailableAsync();
-        var printers = printOk ? await _printer.GetPrintersAsync() : new();
+        // The printer list first: it is cached, and any printer in it proves the
+        // print system is up. Asking IsAvailableAsync first started a second
+        // powershell.exe on Windows every time, which pushed this past the
+        // installer's wait on slow PCs. Only an empty list needs the extra check
+        // to tell "no printers" from "print system down".
+        var printers = await _printer.GetPrintersAsync();
+        var printOk = printers.Count > 0 || await _printer.IsAvailableAsync();
         var printSystem = OperatingSystem.IsWindows() ? "Windows" : "CUPS";
         return Ok(new
         {

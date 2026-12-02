@@ -82,7 +82,13 @@ app.Urls.Add($"http://*:{port}");
 var startLog = app.Services.GetRequiredService<ILogger<Program>>();
 var printSystem = OperatingSystem.IsWindows() ? "Windows Print" : "CUPS (Linux/macOS)";
 startLog.LogInformation("============================================");
-startLog.LogInformation("  Web Print Service v1.0.0");
+// The real build version, not a fixed string: an operator comparing the banner
+// with the release they installed must see the same number.
+var version = (System.Reflection.Assembly.GetEntryAssembly()?
+    .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+    .FirstOrDefault() as System.Reflection.AssemblyInformationalVersionAttribute)?
+    .InformationalVersion.Split('+')[0] ?? "?";
+startLog.LogInformation("  Web Print Service v{Version}", version);
 startLog.LogInformation("  Print System: {PrintSystem}", printSystem);
 startLog.LogInformation("  Swagger: http://localhost:{Port}/swagger", port);
 startLog.LogInformation("============================================");

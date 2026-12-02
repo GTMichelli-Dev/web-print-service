@@ -487,24 +487,49 @@ Start-Service -Name $ServiceName
 # First start on a fresh install is the slow one: a new database, and the
 # antivirus scanning a few hundred just-copied files. Wait generously, but stop
 # early if the service dies - there is nothing to wait for then.
-$health  = $null
-$waitFor = 90
-for ($i = 1; $i -le $waitFor; $i++) {
+#
+# The health check lists the printers, which on Windows means starting
+# powershell.exe - 2-3s on a slow scale-house PC while antivirus scans the new
+# files. A 2s request limit timed out on a perfectly healthy service every time,
+# so allow each request 20s and count the 90s on the clock, not in tries.
+$health   = $null
+$waitFor  = 90
+$started  = [Diagnostics.Stopwatch]::StartNew()
+$lastNote = 0
+while ($started.Elapsed.TotalSeconds -lt $waitFor) {
     Start-Sleep -Seconds 1
     try {
-        $health = Invoke-RestMethod "http://127.0.0.1:$Port/api/status/health" -TimeoutSec 2
+        $health = Invoke-RestMethod "http://127.0.0.1:$Port/api/status/health" -TimeoutSec 20
         break
     } catch { }
 
-    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $secs = [int]$started.Elapsed.TotalSeconds
+    $svc  = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -ne 'Running') {
-        Warn "The service stopped on its own after ${i}s - it failed during startup."
+        Warn "The service stopped on its own after ${secs}s - it failed during startup."
         break
     }
-    if ($i % 15 -eq 0) { Note "still waiting... ${i}s" }
+    if ($secs - $lastNote -ge 15) { Note "still waiting... ${secs}s"; $lastNote = $secs }
 }
 
+# No health answer, but the API itself may still be up - the printer listing is
+# the slow, fragile part (an offline network printer, a stuck spooler). The
+# settings below do not depend on it, and skipping them leaves the service
+# pointed at whatever web app an earlier install saved. So carry on when the
+# settings endpoint answers; stop only when the service truly is not there.
+$apiUp = $false
 if (-not $health) {
+    try {
+        Invoke-RestMethod "http://127.0.0.1:$Port/api/settings" -TimeoutSec 10 | Out-Null
+        $apiUp = $true
+    } catch { }
+}
+
+if ($apiUp) {
+    Warn "The service is running, but its printer check did not answer in ${waitFor}s."
+    Warn "Applying settings anyway. Check printers afterwards with:"
+    Warn "  Get-Service Spooler; Get-Printer"
+} elseif (-not $health) {
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     Write-Host ""
     Warn "The API never answered on port $Port."
@@ -532,21 +557,24 @@ if (-not $health) {
     Warn "  `"$InstallDir\PiPrintService.exe`""
     Die "Aborting before settings are applied - the service is not healthy."
 }
-Ok "Healthy - $($health.printSystem), $($health.printerCount) printer(s) visible."
 
-# The service account sees the machine's printers, not the installing admin's.
-# A network printer added under a user profile is invisible to LocalSystem, and
-# the symptom is exactly this: an install that looks perfect and prints nothing.
-if ($health.printerCount -eq 0) {
-    Warn "No printers are visible to the service account."
-    Warn "Printers added under one user profile do not count. Either add the"
-    Warn "printer for all users, or set the service to log on as that user in"
-    Warn "services.msc -> $ServiceName -> Log On."
-} else {
-    foreach ($p in $health.printers) {
-        $flag = ""
-        if ($p.isDefault) { $flag = " (default)" }
-        Note "  - $($p.displayName)$flag - $($p.status)"
+if ($health) {
+    Ok "Healthy - $($health.printSystem), $($health.printerCount) printer(s) visible."
+
+    # The service account sees the machine's printers, not the installing admin's.
+    # A network printer added under a user profile is invisible to LocalSystem, and
+    # the symptom is exactly this: an install that looks perfect and prints nothing.
+    if ($health.printerCount -eq 0) {
+        Warn "No printers are visible to the service account."
+        Warn "Printers added under one user profile do not count. Either add the"
+        Warn "printer for all users, or set the service to log on as that user in"
+        Warn "services.msc -> $ServiceName -> Log On."
+    } else {
+        foreach ($p in $health.printers) {
+            $flag = ""
+            if ($p.isDefault) { $flag = " (default)" }
+            Note "  - $($p.displayName)$flag - $($p.status)"
+        }
     }
 }
 

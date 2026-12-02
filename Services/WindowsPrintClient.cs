@@ -108,7 +108,7 @@ public class WindowsPrintClient : IPrintClient
             if (ext is ".txt" or ".csv" or ".log")
             {
                 var (ec, output) = await RunPowerShellAsync(
-                    $"Get-Content \"{filePath}\" | Out-Printer -Name \"{printerId}\"");
+                    $"Get-Content \"{filePath}\" | Out-Printer -Name \"{printerId}\"", PrintTimeoutMs);
                 return ec == 0
                     ? (true, $"Sent to {printerId}")
                     : (false, output);
@@ -122,7 +122,8 @@ public class WindowsPrintClient : IPrintClient
 
             // Default: try Start-Process with print verb
             var (exitCode, result) = await RunPowerShellAsync(
-                $"Start-Process -FilePath \"{filePath}\" -Verb Print -ArgumentList '\"/d:{printerId}\"' -Wait -PassThru | Select-Object ExitCode");
+                $"Start-Process -FilePath \"{filePath}\" -Verb Print -ArgumentList '\"/d:{printerId}\"' -Wait -PassThru | Select-Object ExitCode",
+                PrintTimeoutMs);
             return exitCode == 0
                 ? (true, $"Sent to {printerId}")
                 : (false, result);
@@ -240,7 +241,8 @@ public class WindowsPrintClient : IPrintClient
         // Last resort fallback: Start-Process with PrintTo verb (may open a dialog)
         _log.LogWarning("Using fallback print method - it wants a desktop, so it does nothing under a service account.");
         var (exitCode, result) = await RunPowerShellAsync(
-            $"Start-Process -FilePath \"{filePath}\" -Verb PrintTo -ArgumentList '\"{printerId}\"' -Wait -WindowStyle Hidden");
+            $"Start-Process -FilePath \"{filePath}\" -Verb PrintTo -ArgumentList '\"{printerId}\"' -Wait -WindowStyle Hidden",
+            PrintTimeoutMs);
         return exitCode == 0
             ? (true, $"Sent to {printerId}")
             : (false, result);
@@ -312,13 +314,25 @@ public class WindowsPrintClient : IPrintClient
         return null;
     }
 
-    private static async Task<(int exitCode, string output)> RunPowerShellAsync(string script)
+    /// <summary>
+    /// Printer queries (Get-Printer and the like) get 30s. They normally take a
+    /// second or two, but an offline network printer or a stuck spooler can make
+    /// Get-Printer hang for good, and every page load and health check would then
+    /// wait on it forever. Printing passes a longer limit.
+    /// </summary>
+    private const int QueryTimeoutMs = 30_000;
+
+    /// <summary>Printing waits for the job to leave the spooler, so it gets longer.</summary>
+    private const int PrintTimeoutMs = 300_000;
+
+    private static async Task<(int exitCode, string output)> RunPowerShellAsync(string script, int timeoutMs = QueryTimeoutMs)
     {
         return await RunCommandAsync("powershell.exe",
-            $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script.Replace("\"", "\\\"")}\"");
+            $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script.Replace("\"", "\\\"")}\"",
+            timeoutMs);
     }
 
-    private static async Task<(int exitCode, string output)> RunCommandAsync(string command, string args)
+    private static async Task<(int exitCode, string output)> RunCommandAsync(string command, string args, int timeoutMs = PrintTimeoutMs)
     {
         using var process = new Process
         {
@@ -334,10 +348,25 @@ public class WindowsPrintClient : IPrintClient
         };
 
         process.Start();
-        var stdout = await process.StandardOutput.ReadToEndAsync();
-        var stderr = await process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
 
+        // Read both streams at once: reading one to the end first can deadlock
+        // when the process fills the other's pipe buffer.
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        using var cts = new CancellationTokenSource(timeoutMs);
+        try
+        {
+            await process.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            return (-1, $"{Path.GetFileName(command)} did not finish within {timeoutMs / 1000}s and was stopped.");
+        }
+
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
         var output = string.IsNullOrEmpty(stderr) ? stdout : $"{stdout}\n{stderr}";
         return (process.ExitCode, output);
     }
